@@ -6,7 +6,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # ---- CONFIG: edit before pasting -------------------------------------------
 AUTO_REBOOT=1        # 1 = reboot when required, 0 = only report
 RESTART_SERVICES=0   # 1 = needrestart restarts services using outdated libraries
-INSTALL_TOOLS=1      # 1 = install fail2ban/needrestart/debsums if missing, 0 = use only what exists
+INSTALL_TOOLS=1      # 1 = install fail2ban/needrestart/debsums/debsecan/lynis if missing, 0 = use only what exists
 JOURNAL_KEEP_DAYS=30
 JOURNAL_MAX_SIZE=500M
 LOG_KEEP_DAYS=14     # rotated logs (*.gz, *.1, *.old) older than this are deleted
@@ -15,6 +15,13 @@ CACHE_KEEP_DAYS=30   # files in ~/.cache unused for this long are deleted
 DOCKER_PRUNE=1       # 0 = off, 1 = dangling images + build cache,
                      # 2 = ALL unused images + stopped containers + unused networks (never volumes)
 DISK_WARN_PCT=85
+# --- vulnerability scanning ---
+VULN_SCAN=1          # 1 = CVE check of installed packages (debsecan on Debian, pro client on Ubuntu)
+LYNIS=1              # 1 = Lynis hardening audit (takes a few minutes)
+TRIVY=1              # 0 = off, 1 = OS packages + images of running containers,
+                     # 2 = also language libraries (jar, npm, pip, go...) on the whole disk - slow
+                     # Trivy is only used if already installed (it comes from Aqua's own repo).
+TRIVY_SEVERITY=HIGH,CRITICAL
 # -----------------------------------------------------------------------------
 
 FAILED=(); WARNINGS=()
@@ -153,7 +160,100 @@ if need debsums debsums; then
   fi
 fi
 
-section "6. SUSPICIOUS ACTIVITY AUDIT"
+section "6. VULNERABILITY SCAN"
+# Runs AFTER the upgrade, so everything reported here is what the upgrade could NOT fix.
+. /etc/os-release
+echo "--- OS: ${PRETTY_NAME:-unknown}  kernel: $(uname -r)"
+
+echo "--- Security updates still pending (held back or needing package removals):"
+SEC_PENDING=$(apt-get -s dist-upgrade 2>/dev/null | awk '/^Inst / && /[Ss]ecurity/{print $2}' | xargs)
+if [ -n "$SEC_PENDING" ]; then warn "pending security updates: $SEC_PENDING"; else echo "None - OK"; fi
+
+echo "--- Automatic security updates (unattended-upgrades):"
+UU=$(apt-config dump APT::Periodic::Unattended-Upgrade 2>/dev/null | grep -o '"[0-9]*"' | tr -d '"')
+if dpkg -s unattended-upgrades >/dev/null 2>&1 && [ "${UU:-0}" != 0 ]; then echo "Enabled - OK"
+else warn "unattended-upgrades is not installed/enabled - security fixes wait until the next manual run"; fi
+
+echo "--- CPU hardware vulnerabilities (kernel mitigation status):"
+CPU_VULN=$(grep -H . /sys/devices/system/cpu/vulnerabilities/* 2>/dev/null | sed 's|.*/||')
+echo "$CPU_VULN"
+CPU_BAD=$(echo "$CPU_VULN" | grep ':Vulnerable' | cut -d: -f1 | xargs)
+[ -n "$CPU_BAD" ] && warn "CPU vulnerabilities without mitigation: $CPU_BAD (check microcode package / kernel)"
+
+if [ "$VULN_SCAN" = 1 ]; then
+  case "${ID:-}" in
+    debian)
+      # debsecan compares installed versions with the Debian Security Tracker (needs internet).
+      if need debsecan debsecan; then
+        echo "--- CVEs with a fix available in the archive (debsecan --only-fixed):"
+        if DS_FIXED=$(debsecan --suite "${VERSION_CODENAME:-}" --only-fixed 2>&1); then
+          if [ -n "$DS_FIXED" ]; then
+            echo "$DS_FIXED"
+            warn "debsecan: $(echo "$DS_FIXED" | wc -l) fixable CVE(s) still present"
+          else echo "None - OK"; fi
+          echo "Open CVEs with no fix released yet (info only): $(debsecan --suite "${VERSION_CODENAME:-}" 2>/dev/null | wc -l)"
+        else
+          echo "$DS_FIXED"; FAILED+=("debsecan")
+        fi
+      fi ;;
+    ubuntu)
+      # debsecan uses Debian's tracker and gives wrong results on Ubuntu; use Canonical's pro client.
+      if have pro; then
+        echo "--- Security coverage of installed packages (pro security-status):"
+        run "pro security-status" pro security-status
+        if pro cves --help >/dev/null 2>&1; then   # pro client v35+
+          echo "--- Installed packages affected by CVEs (pro cves, first 50 lines):"
+          pro cves 2>&1 | head -50
+        fi
+      else
+        echo "(pro client not installed - skipped; apt install ubuntu-pro-client)"
+      fi ;;
+    *) echo "(no distro CVE scanner for '${ID:-unknown}' - use Trivy)";;
+  esac
+fi
+
+if [ "$TRIVY" != 0 ]; then
+  if have trivy; then
+    TRIVY_OPTS=(--scanners vuln --severity "$TRIVY_SEVERITY" --ignore-unfixed --no-progress --quiet --exit-code 1)
+    if [ "$TRIVY" = 2 ]; then
+      echo "--- Trivy: OS packages + language libraries on / ($TRIVY_SEVERITY, fixable only) - slow:"
+      trivy rootfs "${TRIVY_OPTS[@]}" --skip-dirs /proc,/sys,/dev,/run,/var/lib/docker,/var/lib/containerd / ||
+        warn "trivy: $TRIVY_SEVERITY vulnerabilities on the host (or scan error) - see table above"
+    else
+      echo "--- Trivy: OS packages ($TRIVY_SEVERITY, fixable only):"
+      trivy rootfs "${TRIVY_OPTS[@]}" --pkg-types os / ||
+        warn "trivy: $TRIVY_SEVERITY vulnerabilities in host OS packages (or scan error)"
+    fi
+    if have docker && docker info >/dev/null 2>&1; then
+      for img in $(docker ps --format '{{.Image}}' | sort -u); do
+        echo "--- Trivy: image of running container: $img"
+        trivy image "${TRIVY_OPTS[@]}" "$img" ||
+          warn "trivy: $TRIVY_SEVERITY vulnerabilities in image $img (or scan error)"
+      done
+    fi
+  else
+    echo "(trivy not installed - skipped; install from Aqua's apt repo: https://trivy.dev)"
+  fi
+fi
+
+if [ "$LYNIS" = 1 ] && need lynis lynis; then
+  echo "--- Lynis hardening audit (full log: /var/log/lynis.log):"
+  LYNIS_RPT=/var/log/lynis-report.dat
+  lynis audit system --cronjob >/var/log/lynis-maintenance.out 2>&1
+  if [ -f "$LYNIS_RPT" ]; then
+    echo "Hardening index: $(awk -F= '/^hardening_index=/{print $2}' "$LYNIS_RPT")/100"
+    LYNIS_WARN=$(grep '^warning\[\]=' "$LYNIS_RPT" | sed 's/^warning\[\]=//' | cut -d'|' -f1,2)
+    if [ -n "$LYNIS_WARN" ]; then
+      echo "$LYNIS_WARN"
+      warn "lynis: $(echo "$LYNIS_WARN" | wc -l) warning(s) - details: lynis show details <TEST-ID>"
+    fi
+    echo "Suggestions: $(grep -c '^suggestion\[\]=' "$LYNIS_RPT") (list: grep ^suggestion $LYNIS_RPT)"
+  else
+    FAILED+=("lynis audit")
+  fi
+fi
+
+section "7. SUSPICIOUS ACTIVITY AUDIT"
 echo "--- UID 0 accounts (only 'root' expected):"
 awk -F: '$3==0{print $1}' /etc/passwd
 [ "$(awk -F: '$3==0' /etc/passwd | wc -l)" -gt 1 ] && warn "more than one UID 0 account"
@@ -184,7 +284,7 @@ if [ -n "$FAILED_UNITS" ]; then warn "failed systemd units: $FAILED_UNITS"; else
 echo "--- Top 5 CPU consumers:"
 ps aux --sort=-%cpu | head -6
 
-section "7. DISK & HEALTH"
+section "8. DISK & HEALTH"
 while read -r pct mnt; do warn "disk $mnt is $pct full"; done < <(
   df -P -x tmpfs -x devtmpfs -x squashfs -x overlay | awk -v t="$DISK_WARN_PCT" 'NR>1 && $5+0>=t {print $5, $6}')
 while read -r pct mnt; do warn "inodes on $mnt are $pct used"; done < <(
@@ -200,7 +300,7 @@ find / -xdev -type f -size +200M -not -path '/var/lib/docker/*' -not -path '/var
 if have docker && docker info >/dev/null 2>&1; then echo "--- Docker disk usage:"; docker system df; fi
 echo "Disk free on / before: $DISK_BEFORE | after: $(df -h / | awk 'NR==2{print $4}')"
 
-section "8. SUMMARY"
+section "9. SUMMARY"
 REBOOT=0
 [ -f /run/reboot-required ] && REBOOT=1
 if have needrestart; then   # KSTA > 1 = a newer kernel is installed than the one running
