@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
 # ==========================================================================
-# Smart Server Healthcheck v10.1 — Ferhat
+# Smart Server Healthcheck v10.2 — Ferhat
 # ==========================================================================
+# CHANGES in v10.2:
+#   - Every WARN/CRIT message now says WHAT was found (processes, files,
+#     ports, packages, IPs...), so Slack/JSON/quiet output is actionable.
+#     Lists are capped at DETAIL_MAX items, each cut to DETAIL_WIDTH chars.
+#   - Directory baselines now report which files were added/changed/removed.
+#   - File baselines show the changed lines (/etc/shadow: user names only).
+#   - Root-process check: kernel threads and the script's own commands are
+#     skipped, allowlist is matched exactly (was a substring match, so any
+#     name containing "sh", "su", "wg"... was silently allowed).
+#   - Security-update count was case-sensitive and missed "Debian-Security".
+#   - New "Vulnerabilities" section: CPU flaws, newer kernel not running,
+#     fixable CVEs (debsecan, FULL mode), latest Lynis report.
+#
 # CHANGES in v10.1:
 #   - Removed Traefik from service detection (replaced by host Nginx)
 #   - Added Certbot systemd timer check (auto-renewal verification)
@@ -72,6 +85,12 @@ EXPECTED_PUBLIC_PORTS="${EXPECTED_PUBLIC_PORTS:-22 54321 80 443}"
 EXPECTED_DNS="${EXPECTED_DNS:-}"
 STARTTLS_TARGETS="${STARTTLS_TARGETS:-}"
 
+DETAIL_MAX="${DETAIL_MAX:-5}"        # max items listed inside one WARN/CRIT message
+DETAIL_WIDTH="${DETAIL_WIDTH:-100}"  # max chars per listed item
+PROC_ALLOW_EXTRA="${PROC_ALLOW_EXTRA:-}"  # extra root process names, "|" separated
+LYNIS_REPORT="${LYNIS_REPORT:-/var/log/lynis-report.dat}"
+LYNIS_MAX_AGE_DAYS="${LYNIS_MAX_AGE_DAYS:-8}"
+
 # ══════════════════════════════════════════════════════════════
 # ── HARDENING / RUNTIME
 # ══════════════════════════════════════════════════════════════
@@ -126,6 +145,23 @@ sleep_net()     { [[ "$SLOW_MODE" == "true" ]] && sleep "$NETWORK_DELAY"  2>/dev
 is_root()       { [[ "${EUID:-$(id -u)}" -eq 0 ]]; }
 maybe_sudo()    { if is_root; then "$@"; else sudo "$@" 2>/dev/null; fi; }
 is_interactive(){ [[ -t 1 ]]; }
+
+# join_list "<newline-separated items>" → "a, b, c (+4 more)"
+# Empty lines are ignored; each item is cut to DETAIL_WIDTH chars.
+join_list() {
+  printf '%s\n' "$1" | awk -v max="$DETAIL_MAX" -v w="$DETAIL_WIDTH" '
+    { gsub(/^[ \t]+|[ \t]+$/, "") }
+    NF { n++; if (n <= max) { s = (length($0) > w) ? substr($0, 1, w-1) "…" : $0
+                              out = out (n > 1 ? ", " : "") s } }
+    END { printf "%s", out; if (n > max) printf " (+%d more)", n - max }'
+}
+count_lines() { printf '%s\n' "$1" | grep -c . || true; }
+
+# Process name for a listening port, from `ss -tulpn` output in $PORTS_OUT
+port_proc() {
+  printf '%s\n' "${PORTS_OUT:-}" | awk -v p="$1" '{n=split($5,a,":"); if (a[n]==p) print $0}' \
+    | grep -oP 'users:\(\("\K[^"]+' | sort -u | paste -sd'/' -
+}
 
 cleanup_files=()
 cleanup() { for f in "${cleanup_files[@]:-}"; do rm -f "$f" 2>/dev/null; done; }
@@ -247,24 +283,54 @@ fi
 # ══════════════════════════════════════════════════════════════
 # ── BASELINE HELPERS
 # ══════════════════════════════════════════════════════════════
+# check_file_baseline <label> <file> [users]
+# Keeps a copy of the file next to the hash so a change can be shown as +/- lines.
+# With "users" only the first field (user name) + a hash of each line is kept,
+# so /etc/shadow password hashes never land in the baseline dir or in Slack.
 check_file_baseline() {
-  local label="$1" file="$2"
+  local label="$1" file="$2" mode="${3:-}"
   [[ -f "$file" ]] || { skipped "$label (no file)"; return; }
-  local store="${BASELINE_DIR}/$(echo "$label" | tr ' /' '__').sha256"
+  local base; base="${BASELINE_DIR}/$(echo "$label" | tr ' /' '__')"
+  local store="${base}.sha256" copy="${base}.copy"
   local cur; cur="$(sha256sum "$file" 2>/dev/null | awk '{print $1}')" || return
-  if [[ ! -f "$store" ]]; then
-    echo "$cur" > "$store"; info "$label: baseline stored"
+  local snap
+  if [[ "$mode" == "users" ]]; then
+    snap="$(while IFS= read -r l; do
+              printf '%s:%s\n' "${l%%:*}" "$(printf '%s' "$l" | sha256sum | cut -c1-12)"
+            done < "$file")"
   else
-    local prev; prev="$(cat "$store")"
-    if [[ "$cur" != "$prev" ]]; then
-      crit "$label CHANGED since baseline! ($file)"; echo "$cur" > "$store"
-    else ok "$label unchanged"; fi
+    snap="$(grep -v '^[[:space:]]*\(#\|$\)' "$file" 2>/dev/null || true)"
+  fi
+  if [[ ! -f "$store" ]]; then
+    echo "$cur" > "$store"; printf '%s\n' "$snap" > "$copy"; info "$label: baseline stored"
+  elif [[ "$cur" != "$(cat "$store")" ]]; then
+    local changes=""
+    if [[ -f "$copy" ]]; then
+      changes="$(diff <(cat "$copy") <(printf '%s\n' "$snap") 2>/dev/null \
+        | awk '/^[<>] /{print ($1=="<" ? "-" : "+") substr($0,3)}' || true)"
+      # users mode: "+name" only new = added, only old = removed, both = password/fields changed
+      [[ "$mode" == "users" ]] && changes="$(printf '%s\n' "$changes" | awk -F: 'NF{
+          s=substr($1,1,1); u=substr($1,2); seen[u]=seen[u] s }
+          END{ for (u in seen) print u " (" (seen[u] ~ /[+]/ && seen[u] ~ /-/ ? "changed" : (seen[u] ~ /[+]/ ? "added" : "removed")) ")" }' | sort)"
+    fi
+    if [[ -n "$changes" ]]; then
+      crit "$label CHANGED ($file): $(join_list "$changes")"
+    else
+      crit "$label CHANGED ($file) - only comments/whitespace, or no copy from older version"
+    fi
+    echo "$cur" > "$store"; printf '%s\n' "$snap" > "$copy"
+  else
+    ok "$label unchanged"
+    [[ -f "$copy" ]] || printf '%s\n' "$snap" > "$copy"
   fi
 }
 
+# check_dir_baseline <label> <paths...>
+# Keeps the per-file hash list so a change reports +added ~modified -removed files.
 check_dir_baseline() {
   local label="$1"; shift
-  local store="${BASELINE_DIR}/$(echo "$label" | tr ' /' '__').sha256"
+  local base; base="${BASELINE_DIR}/$(echo "$label" | tr ' /' '__')"
+  local store="${base}.sha256" list="${base}.list"
   local tmp; tmp="$(mktemp)"; cleanup_files+=("$tmp")
   for d in "$@"; do
     [[ -e "$d" ]] && find "$d" -type f -exec sha256sum {} \; 2>/dev/null >> "$tmp" || true
@@ -272,12 +338,25 @@ check_dir_baseline() {
   [[ -s "$tmp" ]] || { skipped "$label (empty)"; return; }
   local cur; cur="$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')"
   if [[ ! -f "$store" ]]; then
-    echo "$cur" > "$store"; info "$label: baseline stored"
+    echo "$cur" > "$store"; cp "$tmp" "$list"; info "$label: baseline stored"
+  elif [[ "$cur" != "$(cat "$store")" ]]; then
+    local changes=""
+    if [[ -f "$list" ]]; then
+      # sha256sum line = 64-char hash, 2 spaces, path (path may contain spaces)
+      changes="$(awk 'NR==FNR { old[substr($0,67)] = substr($0,1,64); next }
+                      { p = substr($0,67); new[p] = substr($0,1,64) }
+                      END { for (p in new) if (!(p in old)) print "+" p; else if (old[p] != new[p]) print "~" p
+                            for (p in old) if (!(p in new)) print "-" p }' "$list" "$tmp" | sort -k1.2)"
+    fi
+    if [[ -n "$changes" ]]; then
+      crit "$label CHANGED: $(join_list "$changes")"
+    else
+      crit "$label CHANGED (file list not stored by older version - shown from next change on)"
+    fi
+    echo "$cur" > "$store"; cp "$tmp" "$list"
   else
-    local prev; prev="$(cat "$store")"
-    if [[ "$cur" != "$prev" ]]; then
-      crit "$label CHANGED since baseline!"; echo "$cur" > "$store"
-    else ok "$label unchanged"; fi
+    ok "$label unchanged"
+    [[ -f "$list" ]] || cp "$tmp" "$list"
   fi
 }
 
@@ -351,7 +430,7 @@ get_public_ip() {
 # HEADER
 # ══════════════════════════════════════════════════════════════
 emit "${BOLD}══ ${HOST_ALIAS}${PUBLIC_IP_HINT:+ @ ${PUBLIC_IP_HINT}} ══${NC}"
-emit "${DIM}Healthcheck v10.1 | ${DATE} | Mode: ${CHECK_MODE}${NC}"
+emit "${DIM}Healthcheck v10.2 | ${DATE} | Mode: ${CHECK_MODE}${NC}"
 sleep_s
 
 # ══════════════════════════════════════════════════════════════
@@ -481,9 +560,7 @@ if $HAS_SYSTEMCTL && [[ ${#_AUTO_SERVICES[@]} -gt 0 ]]; then
 
   _failed_units="$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | grep '\.service$' || true)"
   if [[ -n "$_failed_units" ]]; then
-    _fu_count="$(echo "$_failed_units" | wc -l | tr -d ' ')"
-    warn "${_fu_count} failed systemd unit(s):"
-    echo "$_failed_units" | head -8 | sed 's/^/      /' | while read -r l; do detail "${l#      }"; done
+    warn "$(count_lines "$_failed_units") failed systemd unit(s): $(join_list "$_failed_units")"
   else
     ok "No failed systemd units"
   fi
@@ -495,7 +572,7 @@ if $HAS_NGINX; then
   if echo "$_nginx_test" | grep -q "test is successful"; then
     ok "Nginx config test passed"
   else
-    crit "Nginx config test FAILED — reload will break SSL proxy!"
+    crit "Nginx config test FAILED — reload will break SSL proxy! $(join_list "$(echo "$_nginx_test" | grep -iE 'emerg|error' )")"
   fi
 fi
 
@@ -530,25 +607,33 @@ if $HAS_JOURNALCTL; then
   [[ "$FAILED" =~ ^[0-9]+$ ]] || FAILED=0
   [[ "$INVALID" =~ ^[0-9]+$ ]] || INVALID=0
 
+  # "1.2.3.4 (37x)" — top source IPs of failed passwords
+  _top_ips="$(echo "$_ssh_log" | grep -E 'Failed password|Invalid user' \
+    | grep -oP 'from \K[0-9a-fA-F:.]+' | sort | uniq -c | sort -nr | awk '{print $2" ("$1"x)"}')"
+  _top_users="$(echo "$_ssh_log" | grep -oP 'Invalid user \K\S+' | sort | uniq -c | sort -nr | awk '{print $2" ("$1"x)"}')"
   if   (( FAILED == 0 )); then ok "SSH: 0 failed logins (24h)"
-  elif (( FAILED <  5 )); then warn "SSH failed logins: $FAILED (invalid users: $INVALID)"
+  elif (( FAILED <  5 )); then warn "SSH failed logins: $FAILED (invalid users: $INVALID) — from: $(join_list "$_top_ips")"
   else
-    crit "SSH HIGH failed logins: $FAILED (invalid: $INVALID)"
-    echo "$_ssh_log" | grep 'Failed password' \
-      | awk '{for(i=1;i<=NF;i++) if($i=="from") print $(i+1)}' \
-      | sort | uniq -c | sort -nr | head -3 | while read -r l; do detail "Top IP: ${l}"; done
+    crit "SSH HIGH failed logins: $FAILED (invalid: $INVALID) — top IPs: $(join_list "$_top_ips")${_top_users:+ — tried users: $(join_list "$_top_users")}"
   fi
 
+  # Who ran what: "ferhat: /usr/bin/apt (3x)"
+  _sudo_cmds="$(journalctl --since '24 hours ago' _COMM=sudo --no-pager -o cat 2>/dev/null \
+    | grep 'COMMAND=' | sed -E 's/^[[:space:]]*([^ ]+) : .*COMMAND=(.*)$/\1: \2/' \
+    | sort | uniq -c | sort -nr | awk '{c=$1; $1=""; sub(/^ /,""); print $0" ("c"x)"}' || true)"
   SUDO_COUNT="$(journalctl --since '24 hours ago' _COMM=sudo --no-pager 2>/dev/null \
     | grep -c 'COMMAND=' || true)"
   [[ "$SUDO_COUNT" =~ ^[0-9]+$ ]] || SUDO_COUNT=0
-  (( SUDO_COUNT == 0 )) && ok "Sudo: 0 commands (24h)" || warn "Sudo commands: $SUDO_COUNT (24h)"
+  (( SUDO_COUNT == 0 )) && ok "Sudo: 0 commands (24h)" || warn "Sudo commands: $SUDO_COUNT (24h): $(join_list "$_sudo_cmds")"
 fi
 
 if cmd_exists who; then
-  COUNT="$(who 2>/dev/null | wc -l | tr -d ' ')"
+  _who="$(who 2>/dev/null || true)"
+  COUNT="$(count_lines "$_who")"
   [[ "$COUNT" =~ ^[0-9]+$ ]] || COUNT=0
-  (( COUNT <= 2 )) && ok "Logged-in users: $COUNT" || warn "Unusual logged-in users: $COUNT"
+  # "ferhat pts/0 (1.2.3.4)"
+  _who_list="$(echo "$_who" | awk 'NF{src=($NF ~ /^\(/) ? " "$NF : ""; print $1" "$2 src}')"
+  (( COUNT <= 2 )) && ok "Logged-in users: $COUNT" || warn "Unusual logged-in users: $COUNT — $(join_list "$_who_list")"
 fi
 sleep_s
 
@@ -613,9 +698,9 @@ if $HAS_SS; then
   if [[ -n "$KNOWN_PORTS" ]]; then
     _unexpected=""
     for p in $CURRENT_PORTS; do
-      echo " $KNOWN_PORTS " | grep -q " $p " || _unexpected="${_unexpected} $p"
+      echo " $KNOWN_PORTS " | grep -q " $p " || _unexpected="${_unexpected}"$'\n'"$p ($(port_proc "$p"))"
     done
-    [[ -n "$_unexpected" ]] && warn "Unexpected port(s):${_unexpected}" || ok "Port baseline OK"
+    [[ -n "$_unexpected" ]] && warn "Unexpected port(s): $(join_list "$_unexpected")" || ok "Port baseline OK"
   elif [[ ! -f "$KNOWN_PORTS_FILE" ]]; then
     echo "$CURRENT_PORTS" > "$KNOWN_PORTS_FILE"
     info "Port baseline stored: $CURRENT_PORTS"
@@ -623,9 +708,12 @@ if $HAS_SS; then
     PREV_PORTS="$(cat "$KNOWN_PORTS_FILE")"
     NEW_PORTS=""
     for p in $CURRENT_PORTS; do
-      echo " $PREV_PORTS " | grep -q " $p " || NEW_PORTS="${NEW_PORTS} $p"
+      echo " $PREV_PORTS " | grep -q " $p " || NEW_PORTS="${NEW_PORTS}"$'\n'"$p ($(port_proc "$p"))"
     done
-    [[ -n "$NEW_PORTS" ]] && warn "NEW port(s) since baseline:${NEW_PORTS}" || ok "No new ports"
+    _gone=""
+    for p in $PREV_PORTS; do echo " $CURRENT_PORTS " | grep -q " $p " || _gone="${_gone} $p"; done
+    [[ -n "$NEW_PORTS" ]] && warn "NEW port(s) since baseline: $(join_list "$NEW_PORTS")" || ok "No new ports"
+    [[ -n "$_gone" ]] && info "Port(s) no longer listening:${_gone}"
     echo "$CURRENT_PORTS" > "$KNOWN_PORTS_FILE"
   fi
 fi
@@ -780,8 +868,8 @@ if $HAS_DOCKER || $HAS_K8S; then
     [[ "$EXITED" =~ ^[0-9]+$ ]] || EXITED=0
     [[ "$RESTART" =~ ^[0-9]+$ ]] || RESTART=0
     ok "Containers: ${RUNNING} running"
-    (( EXITED  > 0 )) && warn "Exited containers: $EXITED"
-    (( RESTART > 0 )) && crit "Restarting containers: $RESTART"
+    (( EXITED  > 0 )) && warn "Exited containers: $EXITED — $(join_list "$(docker ps -a -f status=exited --format '{{.Names}} ({{.Status}})' 2>/dev/null)")"
+    (( RESTART > 0 )) && crit "Restarting containers: $RESTART — $(join_list "$(docker ps -a -f status=restarting --format '{{.Names}} ({{.Image}})' 2>/dev/null)")"
 
     while IFS= read -r cname; do
       [[ -z "$cname" ]] && continue
@@ -796,7 +884,7 @@ if $HAS_DOCKER || $HAS_K8S; then
         | grep -iE '\b(error|fatal|panic|exception|oom)\b' \
         | grep -iv 'healthcheck\|debug\|loglevel' | tail -2 || true)"
       if [[ -n "$CERR" ]]; then
-        _cerr=1; warn "Log errors: $cname"
+        _cerr=1; warn "Log errors: $cname — last: $(join_list "$(echo "$CERR" | tail -1)")"
       fi
     done < <(docker ps --format '{{.Names}}' 2>/dev/null || true)
     (( _cerr == 0 )) && ok "No container log errors (30min)"
@@ -812,8 +900,7 @@ if $HAS_DOCKER || $HAS_K8S; then
     if [[ -n "$_k8s_exposed" ]]; then
       _unexpected_svc="$(echo "$_k8s_exposed" | grep -v 'thanos-sort-svc' || true)"
       if [[ -n "$_unexpected_svc" ]]; then
-        warn "Unexpected K8s externally exposed services:"
-        echo "$_unexpected_svc" | while read -r l; do detail "$l"; done
+        warn "Unexpected K8s externally exposed services: $(join_list "$_unexpected_svc")"
       else
         ok "K8s NodePort services are all expected (thanos-sort-svc)"
       fi
@@ -829,7 +916,7 @@ for p in data.get('items',[]):
   if p.get('spec',{}).get('hostNetwork'):
     print(p['metadata']['namespace']+'/'+p['metadata']['name'])
 " 2>/dev/null || true)"
-    [[ -n "$_k8s_hostnet" ]] && warn "K8s pods with hostNetwork=true present" || ok "No K8s pods in host network"
+    [[ -n "$_k8s_hostnet" ]] && warn "K8s pods with hostNetwork=true: $(join_list "$_k8s_hostnet")" || ok "No K8s pods in host network"
   fi
   sleep_s
 fi
@@ -843,15 +930,16 @@ if $HAS_SS; then
   _sus_outbound=""
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
-    _dst="$(echo "$line" | awk '{print $5}')"
-    _proc="$(echo "$line" | awk '{print $7}')"
+    # With a "state" filter ss drops the State column: Recv-Q Send-Q Local Peer Process
+    _dst="$(echo "$line" | awk '{print $4}')"
+    _proc="$(echo "$line" | grep -oP 'users:\(\("\K[^"]+' || true)"
     _port="$(echo "$_dst" | awk -F: '{print $NF}')"
     if [[ "$_port" =~ ^(4444|4445|5555|6666|6667|6668|6669|1337|31337|9001|9002)$ ]]; then
-      _sus_outbound="${_sus_outbound}\n      ${_dst} [${_proc}]"
+      _sus_outbound="${_sus_outbound}"$'\n'"${_dst} [${_proc}]"
     fi
   done < <(ss -tnp state established 2>/dev/null | tail -n +2 || true)
   if [[ -n "$_sus_outbound" ]]; then
-    crit "Suspicious outbound connections (possible C2/reverse shell)"
+    crit "Suspicious outbound connections (possible C2/reverse shell): $(join_list "$_sus_outbound")"
   else
     ok "No suspicious outbound connections"
   fi
@@ -862,20 +950,18 @@ if $HAS_SS; then
                           || ok "ESTABLISHED connections: $_est_count"
 fi
 
-_miner_procs="$(ps aux 2>/dev/null \
-  | grep -iE 'xmrig|minerd|cpuminer|stratum|cryptonight|ethminer|nbminer|t-rex|phoenixminer|lolminer' \
-  | grep -v grep || true)"
-[[ -n "$_miner_procs" ]] && crit "Possible crypto miner process detected!" || ok "No crypto miners detected"
+# One process snapshot for the checks below: "pid user args" (own PID excluded)
+_PS_ALL="$(ps -eo pid=,user=,args= 2>/dev/null | awk -v me="$$" '$1 != me' || true)"
 
-_revshell=""
-while IFS= read -r line; do
-  [[ -z "$line" ]] && continue
-  echo "$line" | grep -q 'grep -' && continue
-  if echo "$line" | grep -qiE 'bash -i.*>&.*/dev/tcp|nc -e|ncat -e|socat.*EXEC|python.*socket.*connect|perl.*socket.*INET|ruby.*TCPSocket|php.*fsockopen.*sh'; then
-    _revshell="yes"
-  fi
-done < <(ps auxww 2>/dev/null | grep -v "$0" || true)
-[[ -n "$_revshell" ]] && crit "Possible REVERSE SHELL detected in process list!" || ok "No reverse shell indicators"
+_miner_procs="$(echo "$_PS_ALL" \
+  | grep -iE 'xmrig|minerd|cpuminer|stratum|cryptonight|ethminer|nbminer|t-rex|phoenixminer|lolminer' \
+  | grep -v grep | awk '{a=$0; sub(/^ *[^ ]+ +[^ ]+ +/, "", a); print "pid "$1" ("$2"): " a}' || true)"
+[[ -n "$_miner_procs" ]] && crit "Possible crypto miner process: $(join_list "$_miner_procs")" || ok "No crypto miners detected"
+
+_revshell="$(echo "$_PS_ALL" | grep -v 'grep -' \
+  | grep -iE 'bash -i.*>&.*/dev/tcp|nc -e|ncat -e|socat.*EXEC|python.*socket.*connect|perl.*socket.*INET|ruby.*TCPSocket|php.*fsockopen.*sh' \
+  | awk '{a=$0; sub(/^ *[^ ]+ +[^ ]+ +/, "", a); print "pid "$1" ("$2"): " a}' || true)"
+[[ -n "$_revshell" ]] && crit "Possible REVERSE SHELL in process list: $(join_list "$_revshell")" || ok "No reverse shell indicators"
 
 _sus_crons=""
 for crondir in /var/spool/cron/crontabs /etc/cron.d; do
@@ -884,17 +970,22 @@ for crondir in /var/spool/cron/crontabs /etc/cron.d; do
     [[ -f "$cronfile" ]] || continue
     while IFS= read -r cronline; do
       if echo "$cronline" | grep -qiE 'curl.*\|.*sh|wget.*\|.*sh|base64|/dev/tcp|python.*-c|perl.*-e'; then
-        _sus_crons="yes"
+        _sus_crons="${_sus_crons}"$'\n'"${cronfile}: ${cronline}"
       fi
     done < <(grep -v '^#\|^$\|^[[:space:]]*$' "$cronfile" 2>/dev/null || true)
   done
 done
-[[ -n "$_sus_crons" ]] && crit "Suspicious cron entries (download+execute / encoded)" || ok "No suspicious cron entries"
+[[ -n "$_sus_crons" ]] && crit "Suspicious cron entries (download+execute / encoded): $(join_list "$_sus_crons")" || ok "No suspicious cron entries"
 
 if [[ "$CHECK_MODE" == "FULL" ]]; then
+  # dpkg -S tells whether a package owns the file (= normal update) or not (= suspicious)
   _recent_mods="$(find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin \
-    -type f -mtime -1 2>/dev/null | head -10 || true)"
-  [[ -n "$_recent_mods" ]] && warn "Recently modified system binaries (24h) present" \
+    -type f -mtime -1 2>/dev/null | while read -r f; do
+      if cmd_exists dpkg && _pkg="$(dpkg -S "$f" 2>/dev/null | cut -d: -f1 | head -1)" && [[ -n "$_pkg" ]]; then
+        echo "$f [pkg $_pkg]"
+      else echo "$f [NO PACKAGE]"; fi
+    done || true)"
+  [[ -n "$_recent_mods" ]] && warn "Recently modified system binaries (24h): $(join_list "$_recent_mods")" \
     || ok "No recently modified system binaries"
 fi
 
@@ -904,13 +995,15 @@ if $HAS_SS; then
     [[ -z "$line" ]] && continue
     _addr="$(echo "$line" | awk '{print $5}')"
     _port="$(echo "$_addr" | awk -F: '{print $NF}')"
-    if echo "$_addr" | grep -qE '^(\*|0\.0\.0\.0|:::)' ; then
+    if echo "$_addr" | grep -qE '^(\*|0\.0\.0\.0|\[::\]|:::)' ; then
       if ! echo " 22 80 443 53 25 $EXPECTED_PUBLIC_PORTS " | grep -q " $_port "; then
-        _all_iface_listen="yes"
+        _p="$(echo "$line" | grep -oP 'users:\(\("\K[^"]+' || true)"
+        _all_iface_listen="${_all_iface_listen}"$'\n'"$(echo "$line" | awk '{print $1}')/${_port} (${_p:-?})"
       fi
     fi
   done < <(ss -tulpn 2>/dev/null | tail -n +2 || true)
-  [[ -n "$_all_iface_listen" ]] && warn "Services bound to 0.0.0.0 on non-standard ports" \
+  _all_iface_listen="$(echo "$_all_iface_listen" | sort -u)"
+  [[ -n "$_all_iface_listen" ]] && warn "Services bound to all interfaces on non-standard ports: $(join_list "$_all_iface_listen")" \
     || ok "No unexpected wildcard listeners"
 fi
 
@@ -974,13 +1067,61 @@ sleep_s
 section "Updates"
 [[ -f /var/run/reboot-required ]] && crit "Reboot required" || ok "No reboot needed"
 if cmd_exists apt-get; then
-  SEC_UPDATES=$(apt-get -s upgrade 2>/dev/null | awk '/^Inst.*security/{c++} END{print c+0}')
-  UPDATES=$(apt-get -s upgrade 2>/dev/null | awk '/^Inst /{c++} END{print c+0}')
+  # dist-upgrade simulation also shows held-back packages; tolower() catches "Debian-Security"
+  _apt_sim="$(apt-get -s dist-upgrade 2>/dev/null | grep '^Inst ' || true)"
+  _sec_pkgs="$(echo "$_apt_sim" | awk 'tolower($0) ~ /security/ {print $2}')"
+  _all_pkgs="$(echo "$_apt_sim" | awk 'NF{print $2}')"
+  SEC_UPDATES="$(count_lines "$_sec_pkgs")"; UPDATES="$(count_lines "$_all_pkgs")"
   [[ "$SEC_UPDATES" =~ ^[0-9]+$ ]] || SEC_UPDATES=0
   [[ "$UPDATES" =~ ^[0-9]+$ ]] || UPDATES=0
-  if   (( SEC_UPDATES > 0 )); then crit "$SEC_UPDATES security updates pending"
-  elif (( UPDATES > 0 ));     then warn "$UPDATES packages upgradable"
+  if   (( SEC_UPDATES > 0 )); then crit "$SEC_UPDATES security updates pending: $(join_list "$_sec_pkgs")"
+  elif (( UPDATES > 0 ));     then warn "$UPDATES packages upgradable: $(join_list "$_all_pkgs")"
   else ok "Packages up-to-date"; fi
+fi
+sleep_s
+
+# ══════════════════════════════════════════════════════════════
+# 12b) VULNERABILITIES (read-only; heavy scans stay in the maintenance script)
+# ══════════════════════════════════════════════════════════════
+section "Vulnerabilities"
+# CPU flaws (Spectre, MDS, ...) that the kernel reports as unmitigated
+_cpu_vuln="$(grep -H '^Vulnerable' /sys/devices/system/cpu/vulnerabilities/* 2>/dev/null \
+  | sed 's|.*/||' || true)"
+[[ -n "$_cpu_vuln" ]] && warn "CPU vulnerabilities without mitigation: $(join_list "$_cpu_vuln")" \
+  || ok "CPU vulnerabilities mitigated/not affected"
+
+# Newer kernel installed but not running (Debian does not always create reboot-required)
+if cmd_exists needrestart && is_root; then
+  _nr="$(needrestart -b -k 2>/dev/null || true)"
+  _ksta="$(echo "$_nr" | awk '/NEEDRESTART-KSTA/{print $2}')"
+  if [[ "${_ksta:-1}" =~ ^[0-9]+$ ]] && (( ${_ksta:-1} > 1 )); then
+    warn "Kernel security fixes not active: running $(echo "$_nr" | awk '/NEEDRESTART-KCUR/{print $2}'), installed $(echo "$_nr" | awk '/NEEDRESTART-KEXP/{print $2}') — reboot"
+  else
+    ok "Running the newest installed kernel"
+  fi
+fi
+
+# Fixable CVEs in installed packages (Debian only; debsecan gives wrong results on Ubuntu)
+_os_id="$( . /etc/os-release 2>/dev/null && echo "${ID:-}" )"
+_os_code="$( . /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-}" )"
+if [[ "$CHECK_MODE" == "FULL" && "$_os_id" == "debian" ]] && cmd_exists debsecan; then
+  _cves="$(timeout 60 debsecan --suite "$_os_code" --only-fixed 2>/dev/null \
+    | awk '{print $1" "$2}' || true)"   # "CVE-2026-1234 openssl"
+  [[ -n "$_cves" ]] && crit "$(count_lines "$_cves") fixable CVE(s) installed: $(join_list "$_cves")" \
+    || ok "debsecan: no fixable CVEs"
+fi
+
+# Latest Lynis audit (written by the maintenance script; not re-run here)
+if [[ -r "$LYNIS_REPORT" ]]; then
+  _ly_age=$(( ( $(date +%s) - $(stat -c %Y "$LYNIS_REPORT") ) / 86400 ))
+  _ly_idx="$(awk -F= '/^hardening_index=/{print $2}' "$LYNIS_REPORT")"
+  _ly_warn="$(grep '^warning\[\]=' "$LYNIS_REPORT" | sed 's/^warning\[\]=//' | cut -d'|' -f1,2 | tr '|' ' ')"
+  if [[ -n "$_ly_warn" ]]; then
+    warn "Lynis (${_ly_age}d old, index ${_ly_idx:-?}): $(join_list "$_ly_warn")"
+  else
+    ok "Lynis: no warnings (index ${_ly_idx:-?}, ${_ly_age}d old)"
+  fi
+  (( _ly_age > LYNIS_MAX_AGE_DAYS )) && info "Lynis report is ${_ly_age}d old - run the maintenance script"
 fi
 sleep_s
 
@@ -989,7 +1130,7 @@ sleep_s
 # ══════════════════════════════════════════════════════════════
 section "File Integrity"
 check_file_baseline "etc_passwd"   /etc/passwd
-check_file_baseline "etc_shadow"   /etc/shadow
+check_file_baseline "etc_shadow"   /etc/shadow users   # report user names only, never hashes
 check_file_baseline "etc_group"    /etc/group
 check_file_baseline "etc_hosts"    /etc/hosts
 check_file_baseline "sshd_config"  /etc/ssh/sshd_config
@@ -1010,16 +1151,18 @@ sleep_s
 section "Account Security"
 ROOT_EXTRA="$(awk -F: '$3==0 && $1!="root"{print $1}' /etc/passwd 2>/dev/null || true)"
 [[ -n "$ROOT_EXTRA" ]] && crit "Non-root UID-0: $ROOT_EXTRA" || ok "No extra UID-0"
-NO_PASS="$(awk -F: '$2=="" && $7!="/usr/sbin/nologin" && $7!="/bin/false" {print $1}' /etc/shadow 2>/dev/null || true)"
-[[ -n "$NO_PASS" ]] && crit "Empty password accounts: $NO_PASS" || ok "No empty passwords"
+# /etc/shadow has no shell field ($7 there is "inactive days"), so the shell is read from /etc/passwd
+NO_PASS="$(awk -F: 'NR==FNR{shell[$1]=$7; next}
+  $2=="" && shell[$1]!~/(nologin|false)$/ {print $1}' /etc/passwd /etc/shadow 2>/dev/null || true)"
+[[ -n "$NO_PASS" ]] && crit "Empty password accounts: $(join_list "$NO_PASS")" || ok "No empty passwords"
 sleep_s
 
 # ══════════════════════════════════════════════════════════════
 # 15) ROOTKIT / MALWARE
 # ══════════════════════════════════════════════════════════════
 section "Malware Scan"
-TMP_EXE="$(find /tmp /var/tmp -type f -executable 2>/dev/null || true)"
-[[ -z "$TMP_EXE" ]] && ok "No executables in /tmp" || crit "Executables in /tmp (possible malware) present"
+TMP_EXE="$(find /tmp /var/tmp /dev/shm -type f -executable -printf '%p (owner %u, %TY-%Tm-%Td %TH:%TM)\n' 2>/dev/null || true)"
+[[ -z "$TMP_EXE" ]] && ok "No executables in /tmp" || crit "Executables in temp dirs (possible malware): $(join_list "$TMP_EXE")"
 
 BAD_BINS="w0rm xpl0it r00tkit h4x r57shell c99shell backdoor"
 BAD_FOUND=""
@@ -1027,22 +1170,36 @@ for b in $BAD_BINS; do cmd_exists "$b" && BAD_FOUND="${BAD_FOUND} $b"; done
 [[ -n "$BAD_FOUND" ]] && crit "Suspicious binaries:$BAD_FOUND" || ok "No rootkit binaries"
 
 DEV_FILES="$(find /dev -maxdepth 1 -type f 2>/dev/null | grep -v '\.d$' || true)"
-[[ -n "$DEV_FILES" ]] && warn "Files in /dev present" || ok "Clean /dev"
+[[ -n "$DEV_FILES" ]] && warn "Files in /dev: $(join_list "$DEV_FILES")" || ok "Clean /dev"
 
 # v10.1: added certbot to allowed processes (runs during auto-renewal)
-PROC_ALLOW="systemd|init|sshd|bash|sh|dash|nginx|apache2|httpd|ufw|cron|crond|dockerd|containerd|runc|mysqld|mariadbd|php-fpm|journald|rsyslogd|auditd|rpcbind|dbus|polkitd|NetworkManager|chronyd|ntpd|fail2ban|wg|wireguard|redis-server|postgres|memcached|node|python3|ruby|java|perl|atd|acpid|irqbalance|snapd|multipathd|systemd-|agetty|login|su|containerd-shim|docker-proxy|kworker|ksoftirqd|migration|rcu|lsmd|packagekit|tuned|accounts-daemon|udisksd|ModemManager|go.d.plugin|apps.plugin|local-path-prov|flannel|coredns|netdata|Xorg|xrdp|xrdp-sesman|fwupd|avahi-daemon|dnsmasq|certbot|k3s|k3s-server|k3s-agent"
-SUSPICIOUS="$(ps -eo pid,user,comm --sort=-%mem 2>/dev/null \
-  | awk -v allow="$PROC_ALLOW" 'NR>1 && $2=="root" && $3 !~ allow {print}' || true)"
-[[ -z "$SUSPICIOUS" ]] && ok "No unexpected root processes" || warn "Unexpected root processes present"
+# v10.2: names are matched EXACTLY (ps "comm" is cut to 15 chars). Prefix families
+#        (systemd-*, php-fpm*, containerd-shim*) are handled with ".*" below.
+PROC_ALLOW="systemd|init|sshd|bash|sh|dash|nginx|apache2|httpd|ufw|cron|crond|dockerd|containerd|runc|mysqld|mariadbd|php-fpm.*|journald|rsyslogd|auditd|rpcbind|dbus-daemon|polkitd|NetworkManager|chronyd|ntpd|fail2ban-server|wireguard|redis-server|postgres|memcached|node|python3|python3\..*|ruby|java|perl|atd|acpid|irqbalance|snapd|multipathd|systemd-.*|agetty|login|su|sudo|containerd-shim.*|docker-proxy|lsmd|packagekitd|tuned|accounts-daemon|udisksd|ModemManager|go.d.plugin|apps.plugin|local-path-prov|flanneld|coredns|netdata|Xorg|xrdp|xrdp-sesman|fwupd|avahi-daemon|dnsmasq|certbot|k3s|k3s-server|k3s-agent|unattended-upgr|thermald|upowerd|cupsd|wpa_supplicant|qemu-ga|cloud-init|sleep|[(]sd-pam[)]|healthcheck.*"
+[[ -n "$PROC_ALLOW_EXTRA" ]] && PROC_ALLOW="${PROC_ALLOW}|${PROC_ALLOW_EXTRA}"
+# Skip kernel threads (PID 2 = kthreadd and its children) and this script's own
+# helper commands (ps/awk run inside this check), then list "comm(pid): args".
+SUSPICIOUS="$(ps -eo pid=,ppid=,user=,comm=,args= 2>/dev/null \
+  | awk -v allow="^(${PROC_ALLOW})$" -v me="$$" '
+      $1==2 || $2==2 || $1==me || $2==me { next }
+      $3!="root" { next }
+      $4=="ps" || $4=="awk" { next }
+      $4 !~ allow { a=$0; sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/, "", a); print $4"("$1"): "a }' || true)"
+[[ -z "$SUSPICIOUS" ]] && ok "No unexpected root processes" \
+  || warn "Unexpected root processes ($(count_lines "$SUSPICIOUS")): $(join_list "$SUSPICIOUS") — allow with PROC_ALLOW_EXTRA"
 
 if cmd_exists dmesg && is_root; then
   _dmesg="$(dmesg --time-format reltime 2>/dev/null || true)"
   OOM="$(echo "$_dmesg" | grep -ciE 'oom.killer|out of memory' || true)"
   [[ "$OOM" =~ ^[0-9]+$ ]] || OOM=0
-  (( OOM > 0 )) && crit "OOM killer events: $OOM" || ok "No OOM events"
-  IOERR="$(echo "$_dmesg" | grep -ciE 'I/O error|EXT4-fs error|remount.*read-only|critical medium error' || true)"
+  # "Killed process 1234 (java)" → which processes the OOM killer took
+  _oom_victims="$(echo "$_dmesg" | grep -oP 'Killed process \d+ \(\K[^)]+' | sort | uniq -c | sort -nr \
+    | awk '{print $2" ("$1"x)"}' || true)"
+  (( OOM > 0 )) && crit "OOM killer events: $OOM${_oom_victims:+ — killed: $(join_list "$_oom_victims")}" || ok "No OOM events"
+  _ioerr_lines="$(echo "$_dmesg" | grep -iE 'I/O error|EXT4-fs error|remount.*read-only|critical medium error' || true)"
+  IOERR="$(count_lines "$_ioerr_lines")"
   [[ "$IOERR" =~ ^[0-9]+$ ]] || IOERR=0
-  (( IOERR > 0 )) && crit "Disk/filesystem errors in dmesg: $IOERR" || ok "No disk errors in dmesg"
+  (( IOERR > 0 )) && crit "Disk/filesystem errors in dmesg: $IOERR — last: $(join_list "$(echo "$_ioerr_lines" | tail -2 | sed 's/^\[[^]]*\] *//')")" || ok "No disk errors in dmesg"
 fi
 sleep_s
 
@@ -1069,22 +1226,31 @@ if [[ "$CHECK_MODE" == "FULL" ]]; then
     cp "$SUID_TMP" "$SUID_STORE"; info "SUID baseline stored"
   else
     _sdiff="$(comm -3 "$SUID_STORE" "$SUID_TMP" || true)"
-    [[ -n "$_sdiff" ]] && warn "SUID changes detected" || ok "SUID unchanged"
+    # comm -3: column 1 = only in old baseline (removed), column 2 = only now (added)
+    _sdiff="$(printf '%s\n' "$_sdiff" | awk -F'\t' 'NF{print ($1!="" ? "-"$1 : "+"$2)}')"
+    [[ -n "$_sdiff" ]] && warn "SUID changes: $(join_list "$_sdiff")" || ok "SUID unchanged"
     cp "$SUID_TMP" "$SUID_STORE"
   fi
 
-  WW_COUNT="$(find / \( -path /proc -o -path /sys -o -path /dev -o -path /run \
-    -o -path /var/lib/docker -o -path /tmp \) -prune -o -perm -0002 -not -type l -print 2>/dev/null \
-    | wc -l || echo 0)"
+  # Sticky-bit dirs (like /var/tmp) are world-writable by design, so they are skipped.
+  _ww_list="$(find / \( -path /proc -o -path /sys -o -path /dev -o -path /run \
+    -o -path /var/lib/docker -o -path /tmp -o -path /snap \) -prune -o -perm -0002 -not -type l \
+    -not \( -type d -perm -1000 \) -print 2>/dev/null || true)"
+  WW_COUNT="$(count_lines "$_ww_list")"
   [[ "$WW_COUNT" =~ ^[0-9]+$ ]] || WW_COUNT=0
-  (( WW_COUNT == 0 )) && ok "No world-writable files" || warn "World-writable files: $WW_COUNT"
+  (( WW_COUNT == 0 )) && ok "No world-writable files" || warn "World-writable files: $WW_COUNT — $(join_list "$_ww_list")"
 
   if is_root; then
-    _ldp=false
-    for pid in /proc/[0-9]*/environ; do
-      strings "$pid" 2>/dev/null | grep -q 'LD_PRELOAD' && { _ldp=true; break; }
+    _ldp=""
+    for env in /proc/[0-9]*/environ; do
+      _val="$(tr '\0' '\n' < "$env" 2>/dev/null | grep -m1 '^LD_PRELOAD=' || true)"
+      [[ -z "$_val" ]] && continue
+      _pid="${env#/proc/}"; _pid="${_pid%/environ}"
+      _ldp="${_ldp}"$'\n'"$(cat "/proc/$_pid/comm" 2>/dev/null)($_pid): ${_val}"
     done
-    $_ldp && crit "LD_PRELOAD found in running processes!" || ok "No LD_PRELOAD injection"
+    # Also a global preload file is a classic rootkit trick
+    [[ -s /etc/ld.so.preload ]] && _ldp="${_ldp}"$'\n'"/etc/ld.so.preload: $(tr '\n' ' ' < /etc/ld.so.preload)"
+    [[ -n "$_ldp" ]] && crit "LD_PRELOAD in use: $(join_list "$_ldp")" || ok "No LD_PRELOAD injection"
   fi
 
   KMOD_STORE="${BASELINE_DIR}/kmodules.txt"
